@@ -8,12 +8,10 @@ from torch import Tensor
 class FlowMatchingScheduler:
     """Quality-Adaptive Flow Matching with per-frame noise control."""
 
-    def __init__(self, sigma_min: float = 1e-4, pred_type: str = "v"):
+    def __init__(self, *, pred_type: str = "v"):
         """Create the velocity-prediction scheduler used by the released models."""
         if pred_type != "v":
             raise ValueError("Released motion priors require pred_type='v'")
-        self.sigma_min = sigma_min
-        self.pred_type = pred_type
 
     @torch.no_grad()
     def sample(

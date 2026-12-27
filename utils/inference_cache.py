@@ -40,7 +40,7 @@ def source_identity(root):
 def clip_input_identity(clip, config, rgb_dir=None):
     files = {}
     for key in ("data_dir", "wilor_dir", "visual_feat_dir", "scene_feat_dir",
-                "depth_signal_dir", "da3_train_dir"):
+                "depth_signal_dir", "vggt_cam_dir"):
         directory = config.get(key)
         files[key] = file_identity(Path(directory) / f"{clip}.npz") if directory else None
     files["rgb"] = file_identity(Path(rgb_dir) / f"{clip}.mp4") if rgb_dir else None
@@ -72,7 +72,7 @@ def read_cached_metrics(path, clip, identity, artifacts):
         with open(path) as handle:
             cached = json.load(handle)
         if not isinstance(cached, dict) or cached.get("schema_version") != CACHE_SCHEMA:
-            return None, "legacy/unknown cache schema"
+            return None, "Unsupported cache schema"
         if cached.get("clip") != clip or cached.get("fingerprint") != identity:
             return None, "run configuration or input content changed"
         metrics = cached.get("metrics")

@@ -4,13 +4,13 @@ __pycache__/
 *.egg-info/
 
 # Checkpoints (downloaded from Hugging Face into save/)
-save/
+/save
 *.pt
 *.pth
 *.ckpt
 
 # Data package (downloaded from Hugging Face into data/)
-data/
+/data
 .cache/huggingface/
 *.npz
 *.npy
@@ -18,15 +18,16 @@ data/
 # MANO models (registration-gated download; never redistributed)
 *.pkl
 
+/configs/*.local.json
+
 # Generated outputs
 outputs/
+args.json
+metrics.jsonl
+metrics.*.bak
 *.rrd
 *.mp4
 *.log
-
-# Internal release-staging material (never ships)
-_SPECS/
-_kat/
 
 # IDE / OS
 .vscode/

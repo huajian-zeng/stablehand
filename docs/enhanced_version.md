@@ -4,8 +4,8 @@ This release extends the StableHand method described in the
 [paper](https://arxiv.org/abs/2605.18553), retaining its quality-aware flow-matching
 framework for world-space dual-hand motion estimation. The main updates are:
 
-- **Camera and scene geometry.** VGGT-Omega replaces Depth Anything 3 to provide
-  camera poses and scene features that condition world-space motion estimation.
+- **Camera and scene geometry.** VGGT-Omega provides camera poses and
+  scene features that condition world-space motion estimation.
 - **Residual wrist motion.** Instead of directly predicting wrist translation,
   the motion prior learns corrections to a smoothed trajectory derived from WiLoR
   in the gravity-aligned world frame.

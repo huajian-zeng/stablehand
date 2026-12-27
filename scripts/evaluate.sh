@@ -53,6 +53,8 @@ import json
 from pathlib import Path
 import sys
 
+from utils.checkpoint import normalize_model_options
+
 split_path, expected, config_path, output_path = sys.argv[1:]
 split_path = Path(split_path)
 if not split_path.is_file():
@@ -61,10 +63,10 @@ ids = json.loads(split_path.read_text())["test"]
 if len(ids) != int(expected) or len(set(ids)) != len(ids):
     raise SystemExit(f"{split_path} must contain {expected} unique test clip IDs")
 clips = [f"clip-{int(c):06d}" for c in ids]
-config = json.loads(Path(config_path).read_text())
+config = normalize_model_options(json.loads(Path(config_path).read_text()))
 missing = []
 for key in ("data_dir", "wilor_dir", "visual_feat_dir", "scene_feat_dir",
-            "da3_train_dir", "depth_signal_dir"):
+            "vggt_cam_dir", "depth_signal_dir"):
     directory = Path(config[key])
     missing.extend(directory / f"{c}.npz" for c in clips if not (directory / f"{c}.npz").is_file())
 for path in [Path(config["normalizer_dir"]) / "mean.pt",

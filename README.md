@@ -24,6 +24,8 @@
 
 ## Updates
 
+[2026-12-27] The [data preprocessing](preprocess/README.md) and [training](docs/training.md) code for StableHand is now available.
+
 [2026-09-25] StableHand was accepted to NeurIPS 2026. See you in Sydney!
 
 [2026-09-07] We released an [enhanced version of StableHand](docs/enhanced_version.md). Code, pretrained models, and HOT3D/ARCTIC data for demos and full evaluation are now available.
@@ -73,7 +75,7 @@ bash scripts/download_pretrained.sh
 bash scripts/download_data.sh
 ```
 
-- [Checkpoints](https://huggingface.co/huajian-zeng/stablehand): two motion priors and a shared Quality Network (~580 MB).
+- [Checkpoints](https://huggingface.co/huajian-zeng/stablehand): the motion priors and Quality Network (~580 MB).
 - [Data](https://huggingface.co/datasets/huajian-zeng/stablehand-data): caches for 244 HOT3D and 155 ARCTIC clips, with videos for six HOT3D and four ARCTIC demos (~835 MB).
 - [MANO models](https://mano.is.tue.mpg.de/) (registration required): place `MANO_LEFT.pkl` and `MANO_RIGHT.pkl` in `data_loaders/mano_models/`.
 
@@ -147,11 +149,16 @@ bash scripts/evaluate.sh all    # both benchmarks
 Results are saved to `outputs/benchmark_hot3d244/` and
 `outputs/benchmark_arctic155/`. Set `DEVICE=cuda:1` to select another GPU.
 
-## TODO List
+See [evaluation](docs/evaluation.md) for benchmark settings and quality labels.
 
-- [x] ~~Inference, evaluation, and visualization code~~
-- [ ] Training code
-- [ ] Data preprocessing code
+## Preprocessing and training
+
+Use the [preprocessing guide](preprocess/README.md) to convert dataset annotations
+and images, build WiLoR and VGGT-Omega caches, and fit training statistics.
+The [training guide](docs/training.md) covers dataset-specific motion priors
+and Quality Networks, including a [shared QN example](docs/training.md#shared-quality-network)
+for HOT3D and ARCTIC. The download above provides evaluation clips.
+Keep the released weights and their calibration values together.
 
 ## Citation
 

@@ -27,7 +27,7 @@ def collate_dual_hand(batch: List[Dict]) -> Dict:
     }
     sequence_keys = (
         "x", "cam_feats", "proposal", "proposal_cam", "proposal_conf",
-        "hand_valid", "visual_feats_perhand", "scene_feats", "da3_depth_signal",
+        "hand_valid", "visual_feats_perhand", "scene_feats", "depth_signal",
         "gt_mano_world_raw", "proposal_world_raw", "trans_base",
     )
     for key in sequence_keys:
@@ -45,20 +45,20 @@ def collate_dual_hand(batch: List[Dict]) -> Dict:
     return result
 
 
-_R_W2D_DA3 = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], dtype=np.float64)
+_R_W2D = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], dtype=np.float64)
 
 
-def _build_da3_cam_feats(clip_id: str, da3_train_dir: str,
+def _build_vggt_cam_feats(clip_id: str, vggt_cam_dir: str,
                           gt_cam_rot6d_fix: np.ndarray,
                           gt_cam_trans: np.ndarray,
                           apply_r_w2d: bool = True) -> np.ndarray:
     """Build cam_feats from an estimated (VGGT-Omega) rebased pose and GT frame-0 anchor."""
-    da3_path = os.path.join(da3_train_dir, f"{clip_id}.npz")
-    if not os.path.exists(da3_path):
+    camera_path = os.path.join(vggt_cam_dir, f"{clip_id}.npz")
+    if not os.path.exists(camera_path):
         raise FileNotFoundError(
-            f"estimated-camera npz not found: {da3_path}")
+            f"estimated-camera npz not found: {camera_path}")
 
-    W2C = np.load(da3_path)["camera_extrinsics"].astype(np.float64)
+    W2C = np.load(camera_path)["camera_extrinsics"].astype(np.float64)
     if W2C.shape[1] == 3:
         T = W2C.shape[0]
         pad = np.zeros((T, 4, 4), dtype=np.float64); pad[:, :3, :] = W2C; pad[:, 3, 3] = 1.0
@@ -83,18 +83,18 @@ def _build_da3_cam_feats(clip_id: str, da3_train_dir: str,
     T0_wc = np.eye(4); T0_wc[:3, :3] = R_gt_wc[0]; T0_wc[:3, 3] = t_gt_wc[0]
 
     if apply_r_w2d:
-        R_W2D_h  = np.eye(4); R_W2D_h[:3, :3]  = _R_W2D_DA3
-        R_W2D_Th = np.eye(4); R_W2D_Th[:3, :3] = _R_W2D_DA3.T
-        T_wc_da3 = np.einsum("ij,tjk,kl->til", R_W2D_Th, C2W, R_W2D_h)
+        R_W2D_h  = np.eye(4); R_W2D_h[:3, :3]  = _R_W2D
+        R_W2D_Th = np.eye(4); R_W2D_Th[:3, :3] = _R_W2D.T
+        T_wc_vggt = np.einsum("ij,tjk,kl->til", R_W2D_Th, C2W, R_W2D_h)
     else:
-        T_wc_da3 = C2W
-    T_wc_da3 = T0_wc @ T_wc_da3
+        T_wc_vggt = C2W
+    T_wc_vggt = T0_wc @ T_wc_vggt
 
-    R_wc_da3 = T_wc_da3[:, :3, :3]
-    t_wc_da3 = T_wc_da3[:, :3, 3]
+    R_wc_vggt = T_wc_vggt[:, :3, :3]
+    t_wc_vggt = T_wc_vggt[:, :3, 3]
 
-    cam_rot6d = np.concatenate([R_wc_da3[:, :, 0], R_wc_da3[:, :, 1]], axis=-1)
-    cam_feats = np.concatenate([cam_rot6d, t_wc_da3], axis=-1).astype(np.float32)
+    cam_rot6d = np.concatenate([R_wc_vggt[:, :, 0], R_wc_vggt[:, :, 1]], axis=-1)
+    cam_feats = np.concatenate([cam_rot6d, t_wc_vggt], axis=-1).astype(np.float32)
     return cam_feats
 
 
@@ -279,9 +279,9 @@ class ClipMotionLoader:
         scene_feat_dir: Optional[str] = None,
         scene_feat_key: str = "scene_pooled",
         depth_signal_dir: Optional[str] = None,
-        use_da3_train: bool = False,
-        da3_train_dir: Optional[str] = None,
-        da3_apply_r_w2d: bool = True,
+        use_vggt_cam: bool = False,
+        vggt_cam_dir: Optional[str] = None,
+        vggt_apply_r_w2d: bool = True,
         gravity_canonical=None,
         tcanon_hand_convention="legacy",
         tcanon_mano_left="official",
@@ -299,10 +299,9 @@ class ClipMotionLoader:
         self.scene_feat_dir = scene_feat_dir
         self.scene_feat_key = scene_feat_key
         self.depth_signal_dir = depth_signal_dir
-        # Checkpoints retain the original names for their VGGT-Omega camera settings.
-        self.use_da3_train = use_da3_train
-        self.da3_train_dir = da3_train_dir
-        self.da3_apply_r_w2d = da3_apply_r_w2d
+        self.use_vggt_cam = use_vggt_cam
+        self.vggt_cam_dir = vggt_cam_dir
+        self.vggt_apply_r_w2d = vggt_apply_r_w2d
         self.trans_residual = bool(trans_residual)
         self.trans_base_smooth_win = int(trans_base_smooth_win or 0)
         self.anchor_conf_min = float(anchor_conf_min or 0.0)
@@ -323,7 +322,6 @@ class ClipMotionLoader:
                                  if isinstance(gravity_canonical, str)
                                  else np.asarray(gravity_canonical, dtype=np.float64))
             md = mano_dir or os.path.join(os.path.dirname(__file__), "mano_models")
-            self.tcanon_mano_left = tcanon_mano_left
             if tcanon_mano_left not in ("official", "patched"):
                 raise ValueError(f"tcanon_mano_left must be official|patched, got {tcanon_mano_left!r}")
             self._mano = {
@@ -341,9 +339,9 @@ class ClipMotionLoader:
                         "tcanon_mano_left=patched requested but MANO_LEFT.shapedirs[:,0,:] "
                         "already differs from MANO_RIGHT's — the smplx quirk this patch "
                         "targets is absent; refusing to double-apply the sign flip.")
-        if use_da3_train and (not da3_train_dir or not os.path.isdir(da3_train_dir)):
+        if use_vggt_cam and (not vggt_cam_dir or not os.path.isdir(vggt_cam_dir)):
             raise ValueError(
-                f"use_da3_train=True but da3_train_dir is missing: {da3_train_dir!r}")
+                f"use_vggt_cam=True but vggt_cam_dir is missing: {vggt_cam_dir!r}")
 
         self.normalizer = None
         if normalizer_dir:
@@ -377,11 +375,11 @@ class ClipMotionLoader:
             cam_rot_6d_fix, data["cam_trans"]
         ], axis=-1).astype(np.float32)
 
-        if self.use_da3_train:
-            cam_feats = _build_da3_cam_feats(
-                clip_id, self.da3_train_dir,
+        if self.use_vggt_cam:
+            cam_feats = _build_vggt_cam_feats(
+                clip_id, self.vggt_cam_dir,
                 cam_rot_6d_fix, data["cam_trans"],
-                apply_r_w2d=self.da3_apply_r_w2d)
+                apply_r_w2d=self.vggt_apply_r_w2d)
         betas = np.concatenate([
             data["left_betas"], data["right_betas"]
         ]).astype(np.float32)
@@ -464,7 +462,7 @@ class ClipMotionLoader:
         if self.depth_signal_dir is not None:
             dpath = os.path.join(self.depth_signal_dir, f"{clip_id}.npz")
             dsig = load_depth_signal(dpath, start, start + crop_len, T)
-            result["da3_depth_signal"] = dsig
+            result["depth_signal"] = dsig
 
         return result
 
@@ -557,18 +555,10 @@ class ClipMotionLoader:
                 f"Scene feature file not found: {path}. "
                 "Pass the correct directory with --scene_feat_dir."
             )
-        s = np.load(path)
-        key = self.scene_feat_key
-        if key not in s.files:
-            raise KeyError(
-                f"Scene feature file {path} has no field {key!r}; "
-                f"available={list(s.files)}. Pass the correct key with "
-                "--scene_feat_key."
-            )
-        feats = s[key][start:end].astype(np.float32)
-        if key == "scene_tokens" and feats.ndim == 3 and "camera_token" in s.files:
-            cam_tok = s["camera_token"][start:end].astype(np.float32)[:, None, :]
-            feats = np.concatenate([feats, cam_tok], axis=1)
+        with np.load(path, allow_pickle=False) as cache:
+            feats = cache[self.scene_feat_key][start:end].astype(np.float32)
+        if feats.ndim != 2:
+            raise ValueError(f"{path}: expected one scene vector per frame")
         if feats.shape[0] < T:
             pad = np.zeros((T - feats.shape[0],) + feats.shape[1:], dtype=np.float32)
             feats = np.concatenate([feats, pad], axis=0)

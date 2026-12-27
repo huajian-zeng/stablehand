@@ -13,10 +13,7 @@ def gravity_down(name):
     """Gravity-down vector for a dataset key."""
     if name not in GRAVITY_TABLE:
         raise KeyError(
-            f"no gravity convention for dataset {name!r}; known: "
-            f"{sorted(GRAVITY_TABLE)}. T_canon needs the world-frame gravity of "
-            "the deploy dataset — add it to GRAVITY_TABLE from that dataset's "
-            "own world convention, never from a camera-down heuristic.")
+            f"Unknown gravity convention {name!r}. Expected one of {sorted(GRAVITY_TABLE)}")
     return GRAVITY_TABLE[name]
 
 
@@ -35,8 +32,8 @@ def encode_r6(R):
     return np.concatenate([R[..., 0, :], R[..., 1, :]], axis=-1)
 
 
-HAND_CONVENTIONS = ("legacy", "fixed", "cols_unified")
-_STATE_ROT_COLUMN = {"legacy": True, "cols_unified": True, "fixed": False}
+HAND_CONVENTIONS = ("legacy", "fixed")
+_STATE_ROT_COLUMN = {"legacy": True, "fixed": False}
 
 
 def state_rot_is_column(hand_convention: str) -> bool:
@@ -49,15 +46,15 @@ def state_rot_is_column(hand_convention: str) -> bool:
             f"{HAND_CONVENTIONS}") from None
 
 
-def gravity_align_rotation(g_down, up_plus_y=True):
-    """Rotation R s.t. R @ g_down = (0,-1,0) [up=+y, ours] or (0,+1,0) [flipped]."""
+def gravity_align_rotation(g_down):
+    """Rotate gravity to the negative Y axis."""
     g = g_down / (np.linalg.norm(g_down) + 1e-9)
     fwd = np.array([0.0, 0.0, 1.0])
     if abs(fwd @ g) > 0.95:
         fwd = np.array([1.0, 0.0, 0.0])
     f = fwd - (fwd @ g) * g
     f = f / (np.linalg.norm(f) + 1e-9)
-    y = (-g) if up_plus_y else g
+    y = -g
     z = f
     x = np.cross(y, z); x = x / (np.linalg.norm(x) + 1e-9)
     z = np.cross(x, y)
@@ -74,20 +71,20 @@ def j0_rest(mano_layer, betas):
     return j[0].astype(np.float64)
 
 
-def build_R_cfw(cam_rot_6d0, cam_trans0, gravity_down, up_plus_y=True):
+def build_R_cfw(cam_rot_6d0, cam_trans0, gravity_down):
     """World->canonical rotation R_cfw and origin c0 from frame-0 camera + gravity."""
     R_wc0 = decode_r6(np.asarray(cam_rot_6d0, dtype=np.float64))
     R_cw0 = R_wc0.T
-    R_grav = gravity_align_rotation(R_cw0 @ np.asarray(gravity_down, float), up_plus_y)
+    R_grav = gravity_align_rotation(R_cw0 @ np.asarray(gravity_down, float))
     R_cfw = R_grav @ R_cw0
     c0 = np.asarray(cam_trans0, dtype=np.float64).copy()
     return R_cfw, c0
 
 
-def tcanon_forward(d, gravity_down, mano, up_plus_y=True,
+def tcanon_forward(d, gravity_down, mano,
                    hand_convention="legacy"):
     """Transform an NPZ-like dict into the canonical frame. Returns (out, params)."""
-    R_cfw, c0 = build_R_cfw(d["cam_rot_6d"][0], d["cam_trans"][0], gravity_down, up_plus_y)
+    R_cfw, c0 = build_R_cfw(d["cam_rot_6d"][0], d["cam_trans"][0], gravity_down)
     out = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in d.items()}
     J0 = {}
 

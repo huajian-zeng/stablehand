@@ -1,0 +1,23 @@
+{
+  "adaptive_sigma_file": "data/hot3d_train/adaptive_sigma.npz",
+  "data_dir": "data/hot3d_train/clips_gt",
+  "dataset": "hot3d",
+  "depth_signal_dir": "data/hot3d_train/depth_signal",
+  "gravity_canonical": "hot3d",
+  "mano_dir": "data_loaders/mano_models",
+  "q_granularity": 2,
+  "qn_arch": "transformer_cam_state",
+  "qn_cam_feat_dim": 9,
+  "qn_d_model": 256,
+  "qn_depth_dim": 3,
+  "qn_heads": 4,
+  "qn_layers": 4,
+  "qn_output_mode": "error",
+  "qn_output_percomp": true,
+  "quality_dir": "data/hot3d_train/quality",
+  "splits_file": "data/hot3d_train/splits.json",
+  "tcanon_hand_convention": "legacy",
+  "tcanon_mano_left": "patched",
+  "train_mode": "qnet_only",
+  "wilor_dir": "data/hot3d_train/wilor_proposals"
+}

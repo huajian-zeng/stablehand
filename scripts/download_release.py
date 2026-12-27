@@ -68,7 +68,6 @@ def main():
         parser.error("--revision must be an immutable 40-character lowercase commit SHA")
     if args.verify_only and args.force_download:
         parser.error("--verify-only and --force-download are mutually exclusive")
-    # Imported lazily so metadata/hash tests have no Hub dependency or credentials.
     from huggingface_hub import HfApi, snapshot_download
     info = HfApi().repo_info(repo_id, repo_type=args.kind, revision=revision, files_metadata=True)
     if info.sha != revision:

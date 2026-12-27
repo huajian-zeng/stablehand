@@ -1,6 +1,7 @@
 """Run StableHand inference, evaluation and Rerun recording on HOT3D or ARCTIC."""
 
 import argparse
+from copy import copy
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import torch
 
 from data_loaders.clip_dataset import ClipMotionLoader, recompose_residual_world_np
 from data_loaders.tcanon import state_rot_is_column
+from utils.checkpoint import normalize_model_options
 from utils.window_util import camera_to_window_relative
 from utils.model_util import create_model_and_scheduler
 from utils.normalizer import Normalizer
@@ -123,11 +125,10 @@ def _sha256_file(path: str) -> str:
 def load_model(ckpt_path: str, device: torch.device, normalizer_dir=None):
     ckpt_dir = os.path.dirname(ckpt_path)
     with open(os.path.join(ckpt_dir, "args.json")) as f:
-        margs = argparse.Namespace(**json.load(f))
+        margs = argparse.Namespace(**normalize_model_options(json.load(f)))
     if (hasattr(margs, "trans_residual_frame")
             and margs.trans_residual_frame != "world"):
-        raise NotImplementedError(
-            "wrist-frame translation residual is not supported by the release")
+        raise ValueError("Expected world-space translation residuals")
     hash_before = _sha256_file(ckpt_path)
     state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     hash_after = _sha256_file(ckpt_path)
@@ -146,10 +147,7 @@ def load_model(ckpt_path: str, device: torch.device, normalizer_dir=None):
     # Apply the override before attempting to open the original path. Keep margs
     # unchanged here so provenance can still describe the checkpoint's settings.
     normalizer = Normalizer(base_dir=normalizer_dir or margs.normalizer_dir)
-    checkpoint_identity = {
-        "checkpoint_sha256": hash_after,
-        "checkpoint_step": int(state["step"]) if "step" in state else None,
-    }
+    checkpoint_identity = {"checkpoint_sha256": hash_after}
     return (model, quality_net, quality_gate, scheduler, normalizer, margs,
             checkpoint_identity)
 
@@ -158,10 +156,10 @@ def load_qn_only(qn_ckpt_path: str, device: torch.device):
     """Load the standalone Quality Network used to predict quality at inference."""
     qn_dir = os.path.dirname(qn_ckpt_path)
     with open(os.path.join(qn_dir, "args.json")) as f:
-        qn_args = argparse.Namespace(**json.load(f))
+        qn_args = argparse.Namespace(**normalize_model_options(json.load(f)))
     if (getattr(qn_args, "qn_output_mode", "q") != "error"
             or int(getattr(qn_args, "q_granularity", 2)) != 2):
-        raise ValueError("Use the released Quality Network checkpoint with wrist/finger error outputs")
+        raise ValueError("QN must predict wrist and finger errors for each hand")
     _, qn_model, _, _ = create_model_and_scheduler(qn_args)
     state = torch.load(qn_ckpt_path, map_location="cpu", weights_only=False)
     qn_state = state.get("quality_net") or state
@@ -170,20 +168,43 @@ def load_qn_only(qn_ckpt_path: str, device: torch.device):
     return qn_model, qn_args
 
 
-def qn_variant_inputs(qn_args, sample, device):
-    """Depth-at-hand observations required by the released Quality Network."""
-    if int(getattr(qn_args, "qn_da3_depth_dim", 0) or 0) == 0:
+def qn_depth_inputs(qn_args, sample, device):
+    """Load depth observations for a depth-conditioned QN."""
+    if int(getattr(qn_args, "qn_depth_dim", 0) or 0) == 0:
         return {}
-    if "da3_depth_signal" not in sample:
+    if "depth_signal" not in sample:
         raise RuntimeError("Quality Network requires --depth_signal_dir")
-    return {"da3_depth_signal": sample["da3_depth_signal"].unsqueeze(0).to(device)}
+    return {"depth_signal": sample["depth_signal"].unsqueeze(0).to(device)}
+
+
+def calibration_loader(loader, dataset, directory, clips_file):
+    if directory is None and clips_file:
+        parent = Path(clips_file).parent
+        if (parent / "splits.json").is_file() and (parent / "clips_gt").is_dir():
+            directory = parent
+    if directory is None:
+        if Path(loader.base_dir).resolve() != Path("data", dataset, "clips_gt").resolve():
+            return loader
+        directory = Path("data", f"{dataset}_train")
+    root = Path(directory)
+    if not (root / "splits.json").is_file():
+        raise ValueError(f"Missing {root}/splits.json. Set --qn_calibration_dir to the assembled training cache.")
+    if (root / "clips_gt").resolve() == Path(loader.base_dir).resolve():
+        return loader
+    calibration = copy(loader)
+    calibration.base_dir = root / "clips_gt"
+    calibration.wilor_dir = root / "wilor_proposals"
+    calibration.depth_signal_dir = root / "depth_signal"
+    calibration.vggt_cam_dir = root / "vggt_scene_cam"
+    calibration.visual_feat_dir = calibration.scene_feat_dir = None
+    return calibration
 
 
 @torch.no_grad()
 def calibrate_qn_sigma(qn_model, qn_args, loader, calibration_clips, device):
     """Compute positive σ_deploy from QN predictions on validated calibration clips."""
     if getattr(qn_args, "qn_output_mode", "q") != "error":
-        raise ValueError("Calibration requires the released error-output Quality Network")
+        raise ValueError("Calibration requires qn_output_mode='error'")
     granularity = int(getattr(qn_args, "q_granularity", 2))
     group_errors = [[] for _ in range(granularity)]
     for cn in calibration_clips:
@@ -197,7 +218,7 @@ def calibrate_qn_sigma(qn_model, qn_args, loader, calibration_clips, device):
         out_log = qn_model(mano_proposal=proposal_cam,
                            raw_confidence=proposal_conf,
                            cam_feats=cam_feats,
-                           **qn_variant_inputs(qn_args, sample, device)
+                           **qn_depth_inputs(qn_args, sample, device)
                            ).squeeze(0).cpu().numpy()
         e_hat = np.expm1(out_log).clip(min=0.0)
         if not np.isfinite(e_hat).all():
@@ -252,7 +273,7 @@ def infer_clip(clip_name: str, loader, model, qg, scheduler, normalizer, train_a
     T = sample["length"]
     q_granularity = int(getattr(train_args, "q_granularity", 2))
     if q_granularity != 2:
-        raise ValueError("The released checkpoints use wrist/finger quality groups (q_granularity=2)")
+        raise ValueError("Expected wrist and finger quality groups (q_granularity=2)")
     if (int(getattr(train_args, "scene_feat_dim", 0) or 0) > 0
             and "scene_feats" not in sample):
         raise RuntimeError(
@@ -274,15 +295,14 @@ def infer_clip(clip_name: str, loader, model, qg, scheduler, normalizer, train_a
         raw_confidence=proposal_conf,
         cam_feats=cam_feats,
     )
-    qn_kwargs.update(qn_variant_inputs(qn_predict_args, sample, device))
+    qn_kwargs.update(qn_depth_inputs(qn_predict_args, sample, device))
     q_pred = qn_predict_model(**qn_kwargs)
     if not torch.isfinite(q_pred).all():
         raise ValueError(f"Non-finite QN predictions for {clip_name}")
     expected_q_dim = 2 * q_granularity
     if q_pred.shape[-1] != expected_q_dim:
         raise ValueError(
-            f"QN ckpt must output grouped q ({expected_q_dim} dims). Got "
-            f"{q_pred.shape[-1]}; use the released Quality Network checkpoint.")
+            f"Expected {expected_q_dim} QN error outputs for both hands, got {q_pred.shape[-1]}")
 
     e_hat = torch.expm1(q_pred).clamp(min=0.0)
     sigma_vec = np.asarray(qn_sigma_vec, dtype=np.float64).reshape(-1)
@@ -316,34 +336,26 @@ def infer_clip(clip_name: str, loader, model, qg, scheduler, normalizer, train_a
                 "vit_obs_mode='perhand' requires sample['visual_feats_perhand']; "
                 "pass --visual_feat_dir")
         vit_feats_perhand = vit_feats_perhand.unsqueeze(0).to(device)
-    obs_gated, obs_bias = qg(proposal, q_for_gate,
-                             vit_feats_perhand=vit_feats_perhand)
+    obs_gated = qg(proposal, q_for_gate, vit_feats_perhand=vit_feats_perhand)
     head_feats = camera_to_window_relative(cam_feats)
 
     model_kwargs = {
         "head_motion_feats": head_feats,
         "obs_gated_tokens": obs_gated,
-        "obs_attn_bias": obs_bias,
-        "proposal": proposal,
-        "proposal_conf": proposal_conf,
         "scene_feats": scene_feats_batch,
         "betas": betas,
         "attention_mask": mask,
         "crop_info": crop_info,
     }
 
-    qpc_inject = q_percomp.unsqueeze(0).to(device)
-    qpc_inject = torch.where(torch.isnan(qpc_inject),
-                             torch.zeros_like(qpc_inject), qpc_inject)
-    model_kwargs["q_per_frame"] = qpc_inject
-
-    qpc_pd = q_percomp.unsqueeze(0).to(device)
-    qpc_pd = torch.where(torch.isnan(qpc_pd), torch.zeros_like(qpc_pd), qpc_pd)
+    quality = q_percomp.unsqueeze(0).to(device)
+    quality = torch.where(torch.isnan(quality), torch.zeros_like(quality), quality)
+    model_kwargs["q_per_frame"] = quality
     q_per_dim = torch.zeros(1, 108, T, device=device)
     for hand_idx, state_off in enumerate((0, 54)):
         qoff = hand_idx * 2
-        q_wrist = qpc_pd[:, :, qoff].unsqueeze(1)
-        q_fingers = qpc_pd[:, :, qoff + 1].unsqueeze(1)
+        q_wrist = quality[:, :, qoff].unsqueeze(1)
+        q_fingers = quality[:, :, qoff + 1].unsqueeze(1)
         q_per_dim[:, state_off:state_off + 6, :] = q_wrist
         q_per_dim[:, state_off + 51:state_off + 54, :] = q_wrist
         q_per_dim[:, state_off + 6:state_off + 51, :] = q_fingers
@@ -439,11 +451,11 @@ def canonical_camera(gt_raw, train_args, mano_l, mano_r, clip_name):
     from data_loaders.geometry import rotation_6d_to_matrix
     fixed = _fix_rot6d_convention(np.asarray(gt_raw["cam_rot_6d"], dtype=np.float32))
     trans = np.asarray(gt_raw["cam_trans"], dtype=np.float64)
-    if getattr(train_args, "use_da3_train", False):
-        from data_loaders.clip_dataset import _build_da3_cam_feats
-        cam = _build_da3_cam_feats(
-            clip_name, train_args.da3_train_dir, fixed, trans,
-            apply_r_w2d=not bool(getattr(train_args, "da3_no_r_w2d", False)))
+    if getattr(train_args, "use_vggt_cam", False):
+        from data_loaders.clip_dataset import _build_vggt_cam_feats
+        cam = _build_vggt_cam_feats(
+            clip_name, train_args.vggt_cam_dir, fixed, trans,
+            apply_r_w2d=not bool(getattr(train_args, "vggt_no_r_w2d", False)))
         fixed, trans = cam[:, :6], cam[:, 6:9].astype(np.float64)
         R = rotation_6d_to_matrix(torch.from_numpy(fixed).float()).numpy()
         return R.transpose(0, 2, 1), trans
@@ -521,7 +533,7 @@ def rrd_and_metrics(
     rgb_frames = None
     if write_rrd:
         cam_R, cam_t = canonical_camera(gt_raw, train_args, mano_l, mano_r, clip_name)
-        rolled = not bool(getattr(train_args, "da3_no_r_w2d", False))
+        rolled = not bool(getattr(train_args, "vggt_no_r_w2d", False))
         rgb_frames, source_shape = read_rgb_frames(rgb_path, T, RRD_IMAGE_SIZE)
         if rgb_frames is not None:
             src_h, src_w = source_shape
@@ -623,11 +635,11 @@ def main():
     ap.add_argument("--wilor_dir", default=None, help="WiLoR proposal cache directory.")
     ap.add_argument("--visual_feat_dir", default=None, help="Per-hand visual feature directory.")
     ap.add_argument("--scene_feat_dir", default=None, help="VGGT-Omega scene feature directory.")
-    ap.add_argument("--scene_feat_key",  default=None,
+    ap.add_argument("--scene_feat_key", default=None, choices=("scene_pooled",),
                     help="Scene feature field in each cache NPZ (released models use scene_pooled).")
     ap.add_argument("--depth_signal_dir", default=None,
                     help="VGGT-Omega per-clip depth-at-hand signal directory; "
-                         "required by checkpoints with qn_da3_depth_dim>0.")
+                         "required by checkpoints with qn_depth_dim>0.")
     ap.add_argument("--rgb_dir", default="data/hot3d/rgb",
                     help="Per-clip input videos (<clip>.mp4) shown in the Rerun "
                          "recording. Shipped for the example clips only; without "
@@ -635,32 +647,18 @@ def main():
     ap.add_argument("--vggt_cam_dir", default=None,
                     help="Override the VGGT-Omega estimated per-frame camera cache "
                          "directory.")
-    ap.add_argument("--qn_ckpt", required=True,
-                    help="Released Quality Network checkpoint for predicting proposal quality.")
-    ap.add_argument("--qn_calibration_clips", default=None,
-                    help="Comma-separated non-test IDs for σ=p80(predicted error)/ln(10). "
-                         "Requires complete calibration caches and a test split. "
-                         "Only used with an error-output QN; overlap is rejected.")
-    ap.add_argument("--qn_calibration_clips_file", default=None,
-                    help="Newline-separated non-test calibration IDs; alternative "
-                         "to --qn_calibration_clips.")
-    ap.add_argument("--test_split_file", default=None,
-                    help="Complete benchmark splits.json used to exclude every test "
-                         "clip from calibration; defaults to data_dir/../splits.json.")
-    ap.add_argument("--qn_n_calibration", type=positive_int, default=30,
-                    help="Number of non-test calibration clips. The released test-only "
-                         "caches require the documented --qn_sigma_override.")
-    ap.add_argument("--qn_sigma_override", type=sigma_vector, default=None,
-                    help="Comma-separated positive finite σ_deploy values in mm, "
-                         "one per QN quality group. Bypasses calibration.")
+    ap.add_argument("--qn_ckpt", required=True, help="Quality Network checkpoint.")
+    calibration = ap.add_mutually_exclusive_group(required=True)
+    calibration.add_argument("--qn_calibration_clips", help="All calibration clip names, separated by commas.")
+    calibration.add_argument("--qn_calibration_clips_file", help="Assembled calibration.txt with one clip per line.")
+    calibration.add_argument("--qn_sigma_override", type=sigma_vector,
+                             help="Published wrist and finger sigma values in mm for the released QN.")
+    ap.add_argument("--qn_calibration_dir", help="Training cache root containing splits.json and clips_gt/.")
+    ap.add_argument("--test_split_file", help="Downloaded benchmark splits.json for this dataset.")
     args = ap.parse_args()
 
-    if args.qn_calibration_clips is not None and args.qn_calibration_clips_file is not None:
-        ap.error("Specify only one calibration list")
-    has_calibration_list = (args.qn_calibration_clips is not None
-                            or args.qn_calibration_clips_file is not None)
-    if has_calibration_list and args.qn_sigma_override is not None:
-        ap.error("A calibration list and --qn_sigma_override are mutually exclusive")
+    if args.qn_calibration_dir is not None and args.qn_sigma_override is not None:
+        ap.error("--qn_calibration_dir cannot be used with --qn_sigma_override")
     if args.clips is not None and args.clips_file is not None:
         raise SystemExit("--clips and --clips_file are mutually exclusive")
     if args.skip_existing and args.per_clip_dir is None:
@@ -690,10 +688,9 @@ def main():
     (model, qn, qg, scheduler, normalizer, train_args,
      checkpoint_identity) = load_model(args.ckpt, device, normalizer_dir=args.normalizer_dir)
     checkpoint_provenance = {
-        "checkpoint_use_est_cam": bool(getattr(train_args, "use_est_cam", False)),
-        "checkpoint_use_vggt_cam": bool(getattr(train_args, "use_da3_train", False)),
-        "checkpoint_vggt_cam_dir": getattr(train_args, "da3_train_dir", None),
-        "checkpoint_vggt_no_r_w2d": bool(getattr(train_args, "da3_no_r_w2d", False)),
+        "checkpoint_use_vggt_cam": bool(getattr(train_args, "use_vggt_cam", False)),
+        "checkpoint_vggt_cam_dir": getattr(train_args, "vggt_cam_dir", None),
+        "checkpoint_vggt_no_r_w2d": bool(getattr(train_args, "vggt_no_r_w2d", False)),
         "checkpoint_normalizer_dir": getattr(train_args, "normalizer_dir", None),
         "checkpoint_trans_residual": bool(getattr(train_args, "trans_residual", False)),
         "checkpoint_trans_base_smooth_win": int(
@@ -718,6 +715,14 @@ def main():
     calibration_test_split = None
     print(f"Loading standalone QN from {args.qn_ckpt}...")
     qn_predict_model, qn_predict_args = load_qn_only(args.qn_ckpt, device)
+    dit_dataset = getattr(train_args, "dataset", None) or getattr(train_args, "gravity_canonical", None)
+    qn_dataset = getattr(qn_predict_args, "dataset", None)
+    supported = qn_dataset if isinstance(qn_dataset, dict) else (qn_dataset,)
+    if dit_dataset is not None and qn_dataset is not None and dit_dataset not in supported:
+        raise ValueError(f"DiT and QN datasets must match: {dit_dataset!r} and {tuple(supported)!r}")
+    if qn_dataset is not None and args.qn_sigma_override is not None:
+        raise ValueError("Provide calibration clips for the trained QN with --qn_calibration_clips_file "
+                         "or --qn_calibration_clips")
     print(f"  QN arch: {qn_predict_args.qn_arch}, "
           f"output_percomp={getattr(qn_predict_args, 'qn_output_percomp', False)}, "
           f"output_mode={getattr(qn_predict_args, 'qn_output_mode', 'q')}, "
@@ -737,7 +742,7 @@ def main():
     if args.scene_feat_dir:  train_args.scene_feat_dir  = args.scene_feat_dir
     if args.scene_feat_key:  train_args.scene_feat_key  = args.scene_feat_key
     if args.depth_signal_dir: train_args.depth_signal_dir = args.depth_signal_dir
-    if args.vggt_cam_dir: train_args.da3_train_dir = args.vggt_cam_dir
+    if args.vggt_cam_dir: train_args.vggt_cam_dir = args.vggt_cam_dir
     ckpt_left = getattr(train_args, "tcanon_mano_left", None)
     if ckpt_left not in ("patched", "official"):
         raise ValueError(
@@ -756,11 +761,11 @@ def main():
         wilor_dir=getattr(train_args, "wilor_dir", None),
         visual_feat_dir=getattr(train_args, "visual_feat_dir", None),
         scene_feat_dir=getattr(train_args, "scene_feat_dir", None),
-        scene_feat_key=getattr(train_args, "scene_feat_key", "geo_feats_cls"),
+        scene_feat_key=getattr(train_args, "scene_feat_key", "scene_pooled"),
         depth_signal_dir=getattr(train_args, "depth_signal_dir", None),
-        use_da3_train=getattr(train_args, "use_da3_train", False),
-        da3_train_dir=getattr(train_args, "da3_train_dir", None),
-        da3_apply_r_w2d=not getattr(train_args, "da3_no_r_w2d", False),
+        use_vggt_cam=getattr(train_args, "use_vggt_cam", False),
+        vggt_cam_dir=getattr(train_args, "vggt_cam_dir", None),
+        vggt_apply_r_w2d=not getattr(train_args, "vggt_no_r_w2d", False),
         gravity_canonical=getattr(train_args, "gravity_canonical", None),
         tcanon_hand_convention=getattr(train_args, "tcanon_hand_convention", "legacy"),
         tcanon_mano_left=getattr(train_args, "tcanon_mano_left", "official"),
@@ -790,17 +795,18 @@ def main():
             "Using σ_deploy override: "
             f"{np.array2string(qn_sigma_vec, precision=3)} mm")
     else:
-        explicit = None
         if args.qn_calibration_clips is not None:
             explicit = args.qn_calibration_clips.split(",")
-        elif args.qn_calibration_clips_file is not None:
+        else:
             explicit = read_clip_list(args.qn_calibration_clips_file)
+        calib_loader = calibration_loader(
+            loader, dit_dataset, args.qn_calibration_dir, args.qn_calibration_clips_file)
         calib_clips, calibration_test_split = select_calibration_clips(
-            train_args.data_dir, clips, explicit=explicit, count=args.qn_n_calibration,
-            test_split_file=args.test_split_file)
+            calib_loader.base_dir, clips, dataset=dit_dataset,
+            explicit=explicit, test_split_file=args.test_split_file)
         print(f"Calibrating σ_deploy on {len(calib_clips)} clips...")
         qn_sigma_vec = calibrate_qn_sigma(
-            qn_predict_model, qn_predict_args, loader, calib_clips, device)
+            qn_predict_model, qn_predict_args, calib_loader, calib_clips, device)
         if len(qn_sigma_vec) == 2:
             qn_sigma_w = float(qn_sigma_vec[0])
             qn_sigma_f = float(qn_sigma_vec[1])
@@ -824,7 +830,7 @@ def main():
         "n_steps": args.n_steps,
         "fps": args.fps,
         "mano_left_convention": ckpt_left,
-        "effective_use_estimated_camera": bool(getattr(train_args, "use_da3_train", False)),
+        "effective_use_estimated_camera": bool(getattr(train_args, "use_vggt_cam", False)),
         "data_dir": train_args.data_dir,
         "wilor_dir": getattr(train_args, "wilor_dir", None),
         "scene_feat_dir": getattr(train_args, "scene_feat_dir", None),
@@ -845,8 +851,8 @@ def main():
             getattr(train_args, "anchor_conf_min", 0.0) or 0.0
         ),
         **checkpoint_provenance,
-        "estimated_camera_dir": getattr(train_args, "da3_train_dir", None),
-        "estimated_camera_apply_r_w2d": not bool(getattr(train_args, "da3_no_r_w2d", False)),
+        "estimated_camera_dir": getattr(train_args, "vggt_cam_dir", None),
+        "estimated_camera_apply_r_w2d": not bool(getattr(train_args, "vggt_no_r_w2d", False)),
         "gravity_canonical": getattr(train_args, "gravity_canonical", None),
         "tcanon_hand_convention": getattr(train_args, "tcanon_hand_convention", "legacy"),
         "tcanon_mano_left": getattr(train_args, "tcanon_mano_left", "official"),

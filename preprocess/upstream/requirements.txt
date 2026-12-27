@@ -1,0 +1,19 @@
+# Install after the base release in an isolated environment. These extras do
+# not replace the base constraints, including its torch/CUDA installation.
+-c ../../requirements-lock.txt
+# A new venv can otherwise shadow the base with its bundled setuptools.
+setuptools==83.0.0
+# Install this CUDA 12.4 wheel first from the PyTorch CUDA 12.4 index.
+torch==2.5.1+cu124
+torchvision==0.20.1+cu124
+roma==1.5.1
+ultralytics==8.1.34
+yacs==0.1.8
+timm==0.9.16
+einops==0.8.1
+omegaconf==2.3.0
+hydra-core==1.3.2
+scikit-image==0.23.1
+dill==0.4.0
+trimesh==3.23.5
+rich==14.1.0

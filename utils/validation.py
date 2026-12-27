@@ -4,6 +4,9 @@ import argparse
 import math
 
 
+COLUMN_ROTATION_MARKER = "cols_v109"
+
+
 def positive_float(value):
     value = float(value)
     if not math.isfinite(value) or value <= 0:

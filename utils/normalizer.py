@@ -6,7 +6,6 @@ import torch.nn as nn
 class Normalizer(nn.Module):
     def __init__(self, base_dir: str, eps: float = 1e-12, disable: bool = False):
         super().__init__()
-        self.base_dir = base_dir
         self.mean_path = os.path.join(base_dir, "mean.pt")
         self.std_path = os.path.join(base_dir, "std.pt")
         self.eps = eps

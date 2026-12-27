@@ -9,16 +9,13 @@
 # Usage:
 #   bash demo.sh              # one demo clip: metrics, a world-frame video, a Rerun (.rrd) recording
 #   CLIP=clip-002026 bash demo.sh   # any other packaged example clip
-#   BENCH=full bash demo.sh   # reproduce the full 244-clip benchmark (metrics only)
+#   BENCH=full bash demo.sh   # save predictions and metrics for all 244 HOT3D clips
 set -e
 
 BENCH=${BENCH:-demo}
 OUT=${OUT:-outputs/demo}
 DEVICE=${DEVICE:-cuda:0}
-# Deployment sigma for q = exp(-error/sigma), calibrated once with the released
-# Quality Network on 30 held-out (non-test) HOT3D clips. Pinning it keeps the
-# benchmark deterministic. Recalibration needs separate non-test conditioning
-# caches and the complete test split; the released test-only caches are insufficient.
+# HOT3D calibration for the released Quality Network.
 SIGMA=${SIGMA:-26.18328668456495,3.9939303136949373}
 
 for f in save/dit_hot3d/model.pt save/qn/model.pt; do

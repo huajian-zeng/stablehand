@@ -12,6 +12,7 @@ import torch
 from data_loaders import tcanon as _tc
 from data_loaders.tcanon import state_rot_is_column
 from eval.metrics import _gt_rot6d_to_rotvec, _quat_wxyz_to_rotvec
+from utils.checkpoint import normalize_model_options
 from utils.mano import create_mano_layers
 from utils.validation import positive_float, positive_int
 
@@ -98,14 +99,19 @@ def image_left_right(gt_npz, rolled):
 IMAGE_ROLL_T = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
 
 
-def estimated_camera(clip, cam_rot6d, cam_t, ck):
+def estimated_camera(clip, cam_rot6d, cam_t, ck, vggt_cam_dir=None):
     """The estimated camera track the model consumed, in the canonical frame."""
-    from data_loaders.clip_dataset import _build_da3_cam_feats, _fix_rot6d_convention
+    from data_loaders.clip_dataset import _build_vggt_cam_feats, _fix_rot6d_convention
     fixed = _fix_rot6d_convention(np.asarray(cam_rot6d, np.float32))
-    if not getattr(ck, "use_est_cam", False):
+    if not getattr(ck, "use_vggt_cam", False):
+        if vggt_cam_dir is not None:
+            raise ValueError("The checkpoint does not use estimated-camera conditioning")
         return fixed, cam_t
-    cam = _build_da3_cam_feats(clip, ck.cam_dir, fixed, cam_t,
+    cam = _build_vggt_cam_feats(clip, vggt_cam_dir or ck.cam_dir, fixed, cam_t,
                                apply_r_w2d=not bool(getattr(ck, "no_r_w2d", False)))
+    if len(cam) != len(cam_t):
+        raise ValueError(f"{clip}: estimated camera has {len(cam)} frames, expected {len(cam_t)}; "
+                         "use --vggt_cam_dir with the aligned inference cache")
     return cam[:, :6], cam[:, 6:9].astype(np.float64)
 
 
@@ -250,7 +256,7 @@ def checkpoint_settings(ckpt_path):
             "reads gravity_canonical / tcanon_hand_convention / tcanon_mano_left "
             "from it; pass --ckpt <dir>/model.pt of a released checkpoint.")
     with open(args_path) as f:
-        args = json.load(f)
+        args = normalize_model_options(json.load(f))
     gravity = args.get("gravity_canonical")
     _tc.gravity_down(gravity)
     left = args.get("tcanon_mano_left")
@@ -259,9 +265,9 @@ def checkpoint_settings(ckpt_path):
             f"checkpoint args.json has tcanon_mano_left={left!r}; expected "
             "'patched' or 'official'.")
     return (gravity, args.get("tcanon_hand_convention", "legacy"), left,
-            argparse.Namespace(no_r_w2d=args.get("da3_no_r_w2d", False),
-                               use_est_cam=args.get("use_da3_train", False),
-                               cam_dir=args.get("da3_train_dir")))
+            argparse.Namespace(no_r_w2d=args.get("vggt_no_r_w2d", False),
+                               use_vggt_cam=args.get("use_vggt_cam", False),
+                               cam_dir=args.get("vggt_cam_dir")))
 
 
 def load_layers(pred_npz, gt_npz, gravity, hand_convention, left_layer,
@@ -295,7 +301,7 @@ def load_layers(pred_npz, gt_npz, gravity, hand_convention, left_layer,
             np.asarray(gt["cam_trans"][:T], np.float64), T)
 
 
-def render(pred_path, gt_dir, rgb_dir, ckpt, out_path, mano_dir, panel, fps):
+def render(pred_path, gt_dir, rgb_dir, ckpt, out_path, mano_dir, panel, fps, *, vggt_cam_dir=None):
     """Write the three-panel comparison video. Returns (out_path, frames)."""
     clip = os.path.splitext(os.path.basename(pred_path))[0]
     gt_path = os.path.join(gt_dir, f"{clip}.npz")
@@ -319,7 +325,7 @@ def render(pred_path, gt_dir, rgb_dir, ckpt, out_path, mano_dir, panel, fps):
                               for (v, m) in layers.values() if m.any()])
     centre = visible.mean(0)
     radius = float(np.percentile(np.linalg.norm(visible - centre, axis=1), 97))
-    est_rot6d, est_t = estimated_camera(clip, cam_rot6d, cam_t, _ck)
+    est_rot6d, est_t = estimated_camera(clip, cam_rot6d, cam_t, _ck, vggt_cam_dir)
     rolled = not bool(getattr(_ck, "no_r_w2d", False))
     heading = camera_heading(est_rot6d, up, visible, centre)
     R, eye, K = look_at(centre, up, heading, radius, (panel, panel), extra=est_t)
@@ -419,13 +425,15 @@ def main():
     ap.add_argument("--out", default=None,
                     help="Output MP4. Default: <pred>_world3d.mp4.")
     ap.add_argument("--mano_dir", default="data_loaders/mano_models")
+    ap.add_argument("--vggt_cam_dir", default=None,
+                    help="Override the checkpoint's estimated-camera directory; use the same aligned cache as inference.")
     ap.add_argument("--panel", type=positive_int, default=680,
                     help="Side length of one square panel, in pixels.")
     ap.add_argument("--fps", type=positive_float, default=30.0)
     a = ap.parse_args()
     out = a.out or (os.path.splitext(a.pred)[0] + "_world3d.mp4")
     path, frames = render(a.pred, a.gt_dir, a.rgb_dir, a.ckpt, out, a.mano_dir,
-                          a.panel, a.fps)
+                          a.panel, a.fps, vggt_cam_dir=a.vggt_cam_dir)
     print(f"wrote {path}  ({frames} frames)")
 
 

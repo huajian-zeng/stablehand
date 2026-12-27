@@ -1,4 +1,4 @@
-"""Quality-aware DiT motion prior for world-space dual-hand inference."""
+"""Quality-aware DiT motion prior for world-space hand motion."""
 
 from typing import Optional, Tuple
 import math
@@ -76,7 +76,6 @@ class MultiHeadAttention(nn.Module):
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.inner_dim = num_heads * head_dim
-        self.scale = head_dim ** -0.5
 
         kv_dim = cross_attention_dim or dim
         self.to_q = nn.Linear(dim, self.inner_dim, bias=False)
@@ -91,7 +90,6 @@ class MultiHeadAttention(nn.Module):
         encoder_hidden_states: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-        attn_bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Attend over x or encoder tokens, with optional rotary embeddings and masks."""
         B, T, _ = x.shape
@@ -111,19 +109,12 @@ class MultiHeadAttention(nn.Module):
             k = apply_rotary_pos_emb(k, cos, sin)
 
         mask = None
-        if attention_mask is not None and encoder_hidden_states is None:
+        if attention_mask is not None:
             if attention_mask.dim() == 3:
                 mask = attention_mask[:, None, :, :].expand(-1, self.num_heads, -1, -1)
             else:
                 mask = attention_mask[:, None, None, :].expand(-1, self.num_heads, T, -1)
             mask = mask.bool()
-
-        if attn_bias is not None:
-            bias = attn_bias[:, None, None, :]
-            if mask is not None:
-                mask = mask.float() + bias
-            else:
-                mask = bias.expand(-1, self.num_heads, T, -1)
 
         out = F.scaled_dot_product_attention(
             q, k, v, attn_mask=mask, dropout_p=self.dropout.p if self.training else 0.0,
@@ -164,10 +155,14 @@ class HeadMotionEncoder(nn.Module):
             nn.Linear(d_model, d_model),
         )
 
-    def forward(self, head_feats: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, head_feats: torch.Tensor, frame_mask=None) -> Tuple[torch.Tensor, torch.Tensor]:
         per_frame = self.per_frame_proj(head_feats)
-        global_emb = self.global_pool(per_frame.mean(dim=1))
-        return per_frame, global_emb
+        if frame_mask is None:
+            pooled = per_frame.mean(dim=1)
+        else:
+            per_frame = per_frame.masked_fill(~frame_mask.unsqueeze(-1), 0)
+            pooled = per_frame.sum(dim=1) / frame_mask.sum(dim=1, keepdim=True).clamp_min(1)
+        return per_frame, self.global_pool(pooled)
 
 
 class HandDiTBlock(nn.Module):
@@ -182,17 +177,13 @@ class HandDiTBlock(nn.Module):
         norm_eps: float = 1e-5,
         ff_inner_dim: Optional[int] = None,
         has_scene_cross_attn: bool = False,
-        has_action_cross_attn: bool = False,
-        cross_attn_order: Tuple[str, ...] = ("scene", "action", "head", "obs"),
+        cross_attn_order: Tuple[str, ...] = ("scene", "head", "obs"),
     ):
         super().__init__()
-        if has_action_cross_attn:
-            raise ValueError("Released motion priors do not use action cross-attention")
-        self.has_scene_cross_attn = has_scene_cross_attn
-        # Checkpoints retain an inactive action entry in their conditioning order.
-        allowed = {"scene", "action", "head", "obs"}
+        allowed = {"scene", "head", "obs"}
         order = list(cross_attn_order)
-        assert set(order) == allowed, f"cross_attn_order must be a permutation of {allowed}, got {order}"
+        if len(order) != len(allowed) or set(order) != allowed:
+            raise ValueError("Expected scene, head and obs once each in cross_attn_order")
         self.cross_attn_order: Tuple[str, ...] = tuple(
             s for s in order
             if (s == "scene" and has_scene_cross_attn)
@@ -232,9 +223,10 @@ class HandDiTBlock(nn.Module):
         scene_tokens: Optional[torch.Tensor] = None,
         head_motion_tokens: Optional[torch.Tensor] = None,
         obs_gated_tokens: Optional[torch.Tensor] = None,
-        obs_attn_bias: Optional[torch.Tensor] = None,
         rotary_embedding: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         time_hidden_states: Optional[torch.Tensor] = None,
+        frame_mask: Optional[torch.Tensor] = None,
+        observation_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, T = hidden_states.shape[:2]
 
@@ -259,22 +251,21 @@ class HandDiTBlock(nn.Module):
                     continue
                 h = self.norm_scene(hidden_states)
                 h = h * (1 + scale) + shift
-                h = self.cross_attn_scene(h, encoder_hidden_states=scene_tokens)
+                h = self.cross_attn_scene(h, encoder_hidden_states=scene_tokens, attention_mask=frame_mask)
                 hidden_states = gate * h + hidden_states
             elif stage == "head":
                 if head_motion_tokens is None:
                     continue
                 h = self.norm_head(hidden_states)
                 h = h * (1 + scale) + shift
-                h = self.cross_attn_head(h, encoder_hidden_states=head_motion_tokens)
+                h = self.cross_attn_head(h, encoder_hidden_states=head_motion_tokens, attention_mask=frame_mask)
                 hidden_states = gate * h + hidden_states
             elif stage == "obs":
                 if obs_gated_tokens is None:
                     continue
                 h = self.norm_obs(hidden_states)
                 h = h * (1 + scale) + shift
-                h = self.cross_attn_obs(h, encoder_hidden_states=obs_gated_tokens,
-                                        attn_bias=obs_attn_bias)
+                h = self.cross_attn_obs(h, encoder_hidden_states=obs_gated_tokens, attention_mask=observation_mask)
                 hidden_states = gate * h + hidden_states
 
         shift_ff, scale_ff, gate_ff = params[idx:idx + 3]
@@ -291,7 +282,7 @@ class HandDiTModel(nn.Module):
 
     def __init__(
         self,
-        hand_feat_dim: int = 48,
+        hand_feat_dim: int = 108,
         head_feat_dim: int = 9,
         betas_dim: int = 20,
         num_layers: int = 8,
@@ -302,30 +293,13 @@ class HandDiTModel(nn.Module):
         disable_tarope: bool = False,
         disable_eff_t: bool = False,
         scene_feat_dim: int = 0,
-        action_feat_dim_dit: int = 0,
         modality_tokens: bool = False,
         q_adaln_dim: int = 0,
-        q_adaln_perhand: bool = False,
         q_granularity: int = 2,
-        depth_cond_dim: int = 0,
-        cross_attn_order: Tuple[str, ...] = ("scene", "action", "head", "obs"),
-        detection_aware_attn: bool = False,
-        detection_attn_q_thresh: float = 0.05,
+        cross_attn_order: Tuple[str, ...] = ("scene", "head", "obs"),
         betas_input_ln: bool = False,
-        presence_head: bool = False,
-        presence_head_input: str = "hidden",
     ):
         super().__init__()
-        unsupported = {
-            "action_feat_dim_dit": action_feat_dim_dit,
-            "q_adaln_perhand": q_adaln_perhand,
-            "depth_cond_dim": depth_cond_dim,
-            "detection_aware_attn": detection_aware_attn,
-            "presence_head": presence_head,
-        }
-        enabled = [name for name, value in unsupported.items() if value]
-        if enabled:
-            raise ValueError("Unsupported motion-prior options: " + ", ".join(enabled))
         self.cross_attn_order = tuple(cross_attn_order)
 
         self.hand_feat_dim = hand_feat_dim
@@ -334,12 +308,9 @@ class HandDiTModel(nn.Module):
         self.disable_crop_embed = disable_crop_embed
         self.disable_tarope = disable_tarope
         self.disable_eff_t = disable_eff_t
-        self.scene_feat_dim = scene_feat_dim
         self.modality_tokens = modality_tokens
-        self.q_adaln_dim = q_adaln_dim
         if q_granularity != 2:
             raise ValueError("Released motion priors use q_granularity=2")
-        self.q_granularity = q_granularity
 
         self.time_embed = ContinuousTimestepEmbedding(self.inner_dim)
 
@@ -420,14 +391,18 @@ class HandDiTModel(nn.Module):
         if zero_init:
             self._zero_init_output()
 
+    @staticmethod
+    def _conditioning_masks(attention_mask):
+        if attention_mask is None or attention_mask.ndim != 2 or attention_mask.all():
+            return None, None
+        frames = attention_mask.bool()
+        return frames, torch.cat((frames, frames), dim=1)
+
     def _zero_init_output(self):
         for p in self.proj_out.parameters():
             nn.init.zeros_(p)
         for p in self.postprocess_conv.parameters():
             nn.init.zeros_(p)
-
-    def num_parameters(self):
-        return sum(p.numel() for p in self.parameters())
 
     def forward(
         self,
@@ -435,23 +410,20 @@ class HandDiTModel(nn.Module):
         timestep: torch.Tensor,
         head_motion_feats: Optional[torch.FloatTensor] = None,
         obs_gated_tokens: Optional[torch.FloatTensor] = None,
-        obs_attn_bias: Optional[torch.FloatTensor] = None,
         scene_feats: Optional[torch.FloatTensor] = None,
         betas: Optional[torch.FloatTensor] = None,
         attention_mask: Optional[torch.LongTensor] = None,
         crop_info: Optional[torch.FloatTensor] = None,
         effective_t: Optional[torch.FloatTensor] = None,
         q_per_frame: Optional[torch.FloatTensor] = None,
-        **kwargs,
     ) -> torch.FloatTensor:
         """Forward pass."""
 
         if self.modality_tokens:
             return self._forward_modality_tokens(
                 hidden_states, timestep, head_motion_feats, obs_gated_tokens,
-                obs_attn_bias, scene_feats, betas, attention_mask, crop_info,
-                effective_t, q_per_frame=q_per_frame,
-                **kwargs)
+                scene_feats, betas, attention_mask, crop_info,
+                effective_t, q_per_frame=q_per_frame)
 
         hidden_states = self.preprocess_conv(hidden_states) + hidden_states
 
@@ -471,13 +443,14 @@ class HandDiTModel(nn.Module):
             hidden_states = self.proj_in(hidden_states)
 
         B, T, _ = hidden_states.shape
+        frame_mask, observation_mask = self._conditioning_masks(attention_mask)
 
         t_emb = self.time_embed(timestep)
 
         head_tokens = None
         head_global = torch.zeros_like(t_emb)
         if head_motion_feats is not None:
-            head_tokens, head_global = self.head_encoder(head_motion_feats)
+            head_tokens, head_global = self.head_encoder(head_motion_feats, frame_mask)
 
         betas_emb = torch.zeros_like(t_emb)
         if betas is not None:
@@ -507,10 +480,6 @@ class HandDiTModel(nn.Module):
         scene_tokens = None
         if self.scene_encoder is not None and scene_feats is not None:
             scene_tokens = self.scene_encoder(scene_feats)
-            if scene_tokens.dim() == 4:
-                B_s, T_s, N_s, D_s = scene_tokens.shape
-                scene_tokens = scene_tokens.reshape(B_s, T_s * N_s, D_s)
-
 
         rotary_embedding = get_1d_rotary_pos_embed(
             self.rotary_embed_dim, T, device=hidden_states.device,
@@ -521,10 +490,11 @@ class HandDiTModel(nn.Module):
             hidden_states = block(
                 hidden_states=hidden_states,
                 attention_mask=attention_mask,
+                frame_mask=frame_mask,
+                observation_mask=observation_mask,
                 scene_tokens=scene_tokens,
                 head_motion_tokens=head_tokens,
                 obs_gated_tokens=obs_gated_tokens,
-                obs_attn_bias=obs_attn_bias,
                 rotary_embedding=rotary_embedding,
                 time_hidden_states=time_hidden_states,
             )
@@ -540,10 +510,9 @@ class HandDiTModel(nn.Module):
         self,
         hidden_states: torch.FloatTensor,
         timestep: torch.Tensor,
-        head_motion_feats=None, obs_gated_tokens=None, obs_attn_bias=None,
+        head_motion_feats=None, obs_gated_tokens=None,
         scene_feats=None, betas=None, attention_mask=None, crop_info=None,
         effective_t=None, q_per_frame=None,
-        **kwargs,
     ) -> torch.FloatTensor:
         """Forward with modality-specific tokenization (4 tokens per frame)."""
         B, C, T = hidden_states.shape
@@ -582,6 +551,7 @@ class HandDiTModel(nn.Module):
         stacked = torch.stack([tok_wL, tok_fL, tok_wR, tok_fR], dim=2)
         hidden_states = stacked.reshape(B, T * 4, self.inner_dim)
         S = T * 4
+        frame_mask, observation_mask = self._conditioning_masks(attention_mask)
 
         if attention_mask is not None:
             attention_mask = attention_mask.repeat_interleave(4, dim=1)
@@ -591,7 +561,7 @@ class HandDiTModel(nn.Module):
         head_tokens = None
         head_global = torch.zeros_like(t_emb)
         if head_motion_feats is not None:
-            head_tokens, head_global = self.head_encoder(head_motion_feats)
+            head_tokens, head_global = self.head_encoder(head_motion_feats, frame_mask)
 
         betas_emb = torch.zeros_like(t_emb)
         if betas is not None:
@@ -623,7 +593,6 @@ class HandDiTModel(nn.Module):
         if self.scene_encoder is not None and scene_feats is not None:
             scene_tokens = self.scene_encoder(scene_feats)
 
-
         rotary_embedding = get_1d_rotary_pos_embed(
             self.rotary_embed_dim, T, device=hidden_states.device,
             offset=abs_offset)
@@ -636,10 +605,11 @@ class HandDiTModel(nn.Module):
             hidden_states = block(
                 hidden_states=hidden_states,
                 attention_mask=attention_mask,
+                frame_mask=frame_mask,
+                observation_mask=observation_mask,
                 scene_tokens=scene_tokens,
                 head_motion_tokens=head_tokens,
                 obs_gated_tokens=obs_gated_tokens,
-                obs_attn_bias=obs_attn_bias,
                 rotary_embedding=rotary_embedding,
                 time_hidden_states=time_hidden_states)
 
